@@ -1,33 +1,32 @@
 //! HTTP Basic authentication with `read` and `readwrite` roles.
 //!
-//! Passwords are verified with argon2id. Because credentials arrive on every
-//! request and argon2 is deliberately slow, a successful verification is
-//! remembered under a keyed hash of the credentials; the key is random per
-//! process and never leaves memory. The slow path is protected twice: a
-//! semaphore bounds concurrent verifications, and a per-client throttle stops
-//! running argon2 for an address that keeps failing.
+//! Every user authenticates with a long random access token sent as the Basic
+//! password. The users file stores the token's SHA-256. Because tokens are
+//! random (see [`generate_token`]), guessing one is infeasible and a fast hash
+//! is enough: there is no slow password hash, no verification cache, and no
+//! per-client throttle to protect one.
 //!
 //! Nothing here logs credentials or the `Authorization` header.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, RwLock};
 
-use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
-use blake2::Blake2bMac;
-use blake2::digest::consts::U32;
-use blake2::digest::{FixedOutput, KeyInit, Update};
-use tokio::sync::Semaphore;
-use tokio::time::Instant;
+use sha2::{Digest, Sha256};
 
-use crate::config::{Access, Cidr, Config, canonical_ip};
+use crate::config::{Access, Config};
 use crate::metrics::Metrics;
 
-/// Upper bound on tracked client addresses in the failure throttle.
-const THROTTLE_CAPACITY: usize = 16_384;
+/// Random bytes in a generated token (hex-encoded, so twice as many characters).
+const TOKEN_BYTES: usize = 32;
+/// Shortest token `hash-token` accepts: 128 bits as hex.
+pub const MIN_TOKEN_LEN: usize = 32;
+
+/// A new random access token.
+pub fn generate_token() -> Result<String, String> {
+    crate::random_hex(TOKEN_BYTES).map_err(|e| format!("cannot get random bytes: {e}"))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -38,13 +37,6 @@ pub enum Role {
 impl Role {
     pub fn allows(self, needed: Role) -> bool {
         self == Role::ReadWrite || needed == Role::Read
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Role::Read => "read",
-            Role::ReadWrite => "readwrite",
-        }
     }
 }
 
@@ -64,35 +56,57 @@ pub enum Decision {
     Unauthorized,
     /// Valid credentials, insufficient role: `403`.
     Forbidden,
-    /// Too many failures from this client: `429` with `Retry-After` seconds.
-    Throttled(u64),
-    /// No verification slot became free in time: `503`.
-    Busy,
 }
 
 #[derive(Debug)]
-pub struct User {
-    pub role: Role,
-    hash: String,
+struct User {
+    name: Arc<str>,
+    role: Role,
+    digest: [u8; 32],
 }
 
 type Users = HashMap<String, User>;
 
-/// Parses the users file: one `username:role:argon2id-hash` per line. Blank
-/// lines and lines starting with `#` are ignored.
-pub fn parse_users(text: &str) -> Result<Users, String> {
+fn sha256(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+/// Lowercase hex SHA-256 of a token, as stored in the users file.
+pub fn hash_token(token: &[u8]) -> String {
+    crate::to_hex(&sha256(token))
+}
+
+fn parse_digest(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Compares two digests without an early exit on the first differing byte.
+fn digest_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Parses the users file: one `username:role:sha256-hex` per line. Blank lines
+/// and lines starting with `#` are ignored.
+fn parse_users(text: &str) -> Result<Users, String> {
     let mut users = Users::new();
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        // Never echo the line itself: it contains a password hash.
+        // Never echo the line itself: it contains a token hash.
         let at = format!("users file line {}", i + 1);
         let mut parts = line.splitn(3, ':');
         let (Some(name), Some(role), Some(hash)) = (parts.next(), parts.next(), parts.next())
         else {
-            return Err(format!("{at}: expected username:role:password-hash"));
+            return Err(format!("{at}: expected username:role:sha256-of-token"));
         };
         if name.is_empty() {
             return Err(format!("{at}: empty username"));
@@ -102,15 +116,13 @@ pub fn parse_users(text: &str) -> Result<Users, String> {
             "readwrite" => Role::ReadWrite,
             _ => return Err(format!("{at}: role must be read or readwrite")),
         };
-        let parsed =
-            PasswordHash::new(hash).map_err(|e| format!("{at}: invalid password hash: {e}"))?;
-        if parsed.algorithm.as_str() != "argon2id" {
-            return Err(format!("{at}: password hash must be argon2id"));
-        }
-        Params::try_from(&parsed).map_err(|e| format!("{at}: invalid argon2 parameters: {e}"))?;
+        let digest = parse_digest(hash).ok_or_else(|| {
+            format!("{at}: expected a SHA-256 as 64 lowercase hex characters (see hash-password)")
+        })?;
         let user = User {
+            name: Arc::from(name),
             role,
-            hash: hash.to_string(),
+            digest,
         };
         if users.insert(name.to_string(), user).is_some() {
             return Err(format!("{at}: duplicate username {name:?}"));
@@ -119,39 +131,9 @@ pub fn parse_users(text: &str) -> Result<Users, String> {
     Ok(users)
 }
 
-/// Hashes a password with the default argon2id parameters and a random salt,
-/// returning the PHC string for the users file.
-pub fn hash_password(password: &[u8]) -> Result<String, String> {
-    hash_password_with(password, Params::default())
-}
-
-pub fn hash_password_with(password: &[u8], params: Params) -> Result<String, String> {
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password(password)
-        .map(|h| h.to_string())
-        .map_err(|e| format!("hashing failed: {e}"))
-}
-
-/// Hashes with explicit argon2id costs (memory in KiB, iterations, lanes).
-/// Tests use it to make cheap hashes; production hashes use the defaults.
-pub fn hash_password_with_cost(
-    password: &[u8],
-    m_kib: u32,
-    t: u32,
-    p: u32,
-) -> Result<String, String> {
-    let params =
-        Params::new(m_kib, t, p, None).map_err(|e| format!("invalid argon2 parameters: {e}"))?;
-    hash_password_with(password, params)
-}
-
-/// Verifies a password against a PHC string, using the parameters stored in
-/// the hash. Comparison of the digest is constant-time inside the library.
-pub fn verify_password(password: &[u8], hash: &str) -> bool {
-    match PasswordHash::new(hash) {
-        Ok(parsed) => Argon2::default().verify_password(password, &parsed).is_ok(),
-        Err(_) => false,
-    }
+/// Number of users in a users file's text; validates it like the server does.
+pub fn count_users(text: &str) -> Result<usize, String> {
+    parse_users(text).map(|u| u.len())
 }
 
 /// Decodes standard base64 (RFC 4648 alphabet, padding optional).
@@ -200,77 +182,10 @@ pub fn parse_basic(header: &[u8]) -> Option<(String, Vec<u8>)> {
     Some((username, decoded[colon + 1..].to_vec()))
 }
 
-/// Works out the client address for throttling. `X-Forwarded-For` is trusted
-/// only when the TCP peer is a configured proxy, and then only its last entry:
-/// the one that proxy appended. Anything a client put in front is ignored.
-pub fn client_ip(peer: IpAddr, forwarded_for: Option<&[u8]>, trusted: &[Cidr]) -> IpAddr {
-    let peer = canonical_ip(peer);
-    if !trusted.iter().any(|net| net.contains(peer)) {
-        return peer;
-    }
-    forwarded_for
-        .and_then(|v| std::str::from_utf8(v).ok())
-        .and_then(|v| v.rsplit(',').next())
-        .and_then(|last| parse_forwarded_entry(last.trim()))
-        .map_or(peer, canonical_ip)
-}
-
-fn parse_forwarded_entry(s: &str) -> Option<IpAddr> {
-    if let Ok(ip) = s.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    // Load balancers can be configured to append the client port.
-    if let Ok(addr) = s.parse::<std::net::SocketAddr>() {
-        return Some(addr.ip());
-    }
-    None
-}
-
-/// IPv6 clients are throttled per /64, since one host controls a whole one.
-fn throttle_key(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
-        v4 => v4,
-    }
-}
-
-struct Verified {
-    username: Arc<str>,
-    role: Role,
-    expires: Instant,
-}
-
-#[derive(Default)]
-struct VerifiedCache {
-    entries: HashMap<[u8; 32], Verified>,
-    /// Bumped on every users-file reload, so a verification that started
-    /// before a reload cannot repopulate the cache afterwards.
-    generation: u64,
-}
-
-struct Failures {
-    window_start: Instant,
-    count: u32,
-}
-
 pub struct Auth {
     users_file: Option<PathBuf>,
     users: RwLock<Arc<Users>>,
     anonymous: Access,
-    mac_key: [u8; 32],
-    cache: Mutex<VerifiedCache>,
-    cache_ttl: Duration,
-    slots: Arc<Semaphore>,
-    wait_timeout: Duration,
-    failure_limit: u32,
-    failure_window: Duration,
-    throttle: Mutex<HashMap<IpAddr, Failures>>,
-    /// Verified for unknown usernames, so they cost the same as a wrong password.
-    dummy_hash: RwLock<Arc<str>>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn load_users(path: &PathBuf) -> Result<Users, String> {
@@ -279,240 +194,68 @@ fn load_users(path: &PathBuf) -> Result<Users, String> {
     parse_users(&text)
 }
 
-/// A hash to burn time on for unknown usernames, with the same cost
-/// parameters as the real hashes.
-fn make_dummy_hash(users: &Users) -> Result<Arc<str>, String> {
-    let params = users
-        .values()
-        .next()
-        .and_then(|u| PasswordHash::new(&u.hash).ok())
-        .and_then(|h| Params::try_from(&h).ok())
-        .unwrap_or_default();
-    hash_password_with(b"no-such-user", params).map(Arc::from)
-}
-
 impl Auth {
     pub fn new(cfg: &Config) -> Result<Auth, String> {
         let users = match &cfg.users_file {
             Some(path) => load_users(path)?,
             None => Users::new(),
         };
-        let mut mac_key = [0u8; 32];
-        getrandom::fill(&mut mac_key).map_err(|e| format!("cannot get random bytes: {e}"))?;
         Ok(Auth {
             users_file: cfg.users_file.clone(),
-            dummy_hash: RwLock::new(make_dummy_hash(&users)?),
             users: RwLock::new(Arc::new(users)),
             anonymous: cfg.anonymous_access,
-            mac_key,
-            cache: Mutex::new(VerifiedCache::default()),
-            cache_ttl: cfg.auth_cache_ttl,
-            slots: Arc::new(Semaphore::new(cfg.auth_concurrency)),
-            wait_timeout: cfg.auth_wait_timeout,
-            failure_limit: cfg.auth_failure_limit,
-            failure_window: cfg.auth_failure_window,
-            throttle: Mutex::new(HashMap::new()),
         })
     }
 
+    fn users(&self) -> Arc<Users> {
+        self.users.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn user_count(&self) -> usize {
-        self.users.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.users().len()
     }
 
     /// Re-reads the users file (SIGHUP). On error the current users stay in
-    /// effect. On success every remembered verification is dropped, so removed
-    /// users and changed passwords stop working immediately.
+    /// effect. On success removed users and changed tokens stop working at once.
     pub fn reload(&self) -> Result<usize, String> {
         let Some(path) = &self.users_file else {
             return Ok(0);
         };
         let users = load_users(path)?;
-        let dummy = make_dummy_hash(&users)?;
         let count = users.len();
         *self.users.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(users);
-        *self.dummy_hash.write().unwrap_or_else(|e| e.into_inner()) = dummy;
-        let mut cache = lock(&self.cache);
-        cache.entries.clear();
-        cache.generation += 1;
         Ok(count)
     }
 
-    fn mac(&self, username: &str, password: &[u8]) -> [u8; 32] {
-        // The key length is fixed and valid, so construction cannot fail; the
-        // fallback keeps this panic-free regardless.
-        let Ok(mut mac) = Blake2bMac::<U32>::new_from_slice(&self.mac_key) else {
-            return [0; 32];
-        };
-        // Length-prefix the username so (user, password) pairs cannot collide.
-        mac.update(&(username.len() as u64).to_le_bytes());
-        mac.update(username.as_bytes());
-        mac.update(password);
-        mac.finalize_fixed().into()
-    }
-
-    fn cached(&self, mac: &[u8; 32]) -> Option<(Arc<str>, Role)> {
-        let mut cache = lock(&self.cache);
-        match cache.entries.get(mac) {
-            Some(v) if v.expires > Instant::now() => Some((v.username.clone(), v.role)),
-            Some(_) => {
-                cache.entries.remove(mac);
-                None
-            }
-            None => None,
-        }
-    }
-
-    fn throttled(&self, client: IpAddr) -> Option<u64> {
-        let throttle = lock(&self.throttle);
-        let f = throttle.get(&throttle_key(client))?;
-        let elapsed = f.window_start.elapsed();
-        (f.count >= self.failure_limit && elapsed < self.failure_window)
-            .then(|| (self.failure_window - elapsed).as_secs().max(1))
-    }
-
-    fn record_failure(&self, client: IpAddr, metrics: &Metrics) {
-        metrics.auth_failures.fetch_add(1, Relaxed);
-        let now = Instant::now();
-        let mut throttle = lock(&self.throttle);
-        let key = throttle_key(client);
-        if let Some(f) = throttle.get_mut(&key) {
-            if now.duration_since(f.window_start) >= self.failure_window {
-                *f = Failures {
-                    window_start: now,
-                    count: 1,
-                };
-            } else {
-                f.count = f.count.saturating_add(1);
-            }
-            return;
-        }
-        if throttle.len() >= THROTTLE_CAPACITY {
-            let window = self.failure_window;
-            throttle.retain(|_, f| now.duration_since(f.window_start) < window);
-        }
-        // If the table is still full, this failure goes unrecorded; the
-        // verification semaphore remains as the backstop.
-        if throttle.len() < THROTTLE_CAPACITY {
-            throttle.insert(
-                key,
-                Failures {
-                    window_start: now,
-                    count: 1,
-                },
-            );
-        }
-    }
-
     /// Decides whether a request may proceed. `header` is the raw
-    /// `Authorization` value, `client` the address from [`client_ip`].
-    pub async fn check(
-        &self,
-        header: Option<&[u8]>,
-        client: IpAddr,
-        needed: Role,
-        metrics: &Metrics,
-    ) -> Decision {
+    /// `Authorization` value.
+    pub fn check(&self, header: Option<&[u8]>, needed: Role, metrics: &Metrics) -> Decision {
+        let fail = || {
+            metrics.auth_failures.fetch_add(1, Relaxed);
+            Decision::Unauthorized
+        };
         let Some(header) = header else {
             if anonymous_allows(self.anonymous, needed) {
                 return Decision::Allow(None);
             }
-            metrics.auth_failures.fetch_add(1, Relaxed);
-            return Decision::Unauthorized;
+            return fail();
         };
         // Credentials that are present must be right, even when anonymous
-        // access would have been enough: this surfaces a misconfigured password.
-        let Some((username, password)) = parse_basic(header) else {
-            self.record_failure(client, metrics);
-            return Decision::Unauthorized;
+        // access would have been enough: this surfaces a misconfigured token.
+        let Some((username, token)) = parse_basic(header) else {
+            return fail();
         };
-        let grant = |name: Arc<str>, role: Role| {
-            if role.allows(needed) {
-                Decision::Allow(Some(name))
-            } else {
-                Decision::Forbidden
-            }
+        let users = self.users();
+        let Some(user) = users.get(&username) else {
+            return fail();
         };
-
-        // Fast path: no argon2, not subject to the throttle or the semaphore.
-        let mac = self.mac(&username, &password);
-        if let Some((name, role)) = self.cached(&mac) {
-            return grant(name, role);
+        if !digest_eq(&sha256(&token), &user.digest) {
+            return fail();
         }
-
-        if let Some(retry_after) = self.throttled(client) {
-            metrics.auth_throttled.fetch_add(1, Relaxed);
-            return Decision::Throttled(retry_after);
-        }
-        let permit =
-            match tokio::time::timeout(self.wait_timeout, self.slots.clone().acquire_owned()).await
-            {
-                Ok(Ok(permit)) => permit,
-                _ => {
-                    metrics.auth_busy.fetch_add(1, Relaxed);
-                    return Decision::Busy;
-                }
-            };
-        // Another request with the same credentials may have verified them
-        // while this one waited for a slot.
-        if let Some((name, role)) = self.cached(&mac) {
-            return grant(name, role);
-        }
-
-        let generation = lock(&self.cache).generation;
-        let users = self.users.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let (hash, role): (Arc<str>, Option<Role>) = match users.get(&username) {
-            Some(user) => (Arc::from(user.hash.as_str()), Some(user.role)),
-            None => (
-                self.dummy_hash
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone(),
-                None,
-            ),
-        };
-        // The permit moves into the blocking task, so the slot stays taken for
-        // as long as the CPU work runs even if this request is abandoned. It
-        // comes back with the result and is released only after the result is
-        // in the cache, so the next waiter finds it there instead of running
-        // argon2 again for the same credentials.
-        metrics.auth_verifications.fetch_add(1, Relaxed);
-        let (verified, permit) =
-            tokio::task::spawn_blocking(move || (verify_password(&password, &hash), permit))
-                .await
-                .map_or((false, None), |(verified, permit)| (verified, Some(permit)));
-
-        match role {
-            Some(role) if verified => {
-                let name: Arc<str> = Arc::from(username.as_str());
-                let mut cache = lock(&self.cache);
-                if cache.generation == generation {
-                    let capacity = users.len() * 4 + 16;
-                    if cache.entries.len() >= capacity {
-                        let now = Instant::now();
-                        cache.entries.retain(|_, v| v.expires > now);
-                        if cache.entries.len() >= capacity {
-                            cache.entries.clear();
-                        }
-                    }
-                    cache.entries.insert(
-                        mac,
-                        Verified {
-                            username: name.clone(),
-                            role,
-                            expires: Instant::now() + self.cache_ttl,
-                        },
-                    );
-                }
-                drop(cache);
-                drop(permit);
-                grant(name, role)
-            }
-            _ => {
-                // Failures are never cached: a later correct password is
-                // always evaluated on its own merits.
-                self.record_failure(client, metrics);
-                Decision::Unauthorized
-            }
+        if user.role.allows(needed) {
+            Decision::Allow(Some(user.name.clone()))
+        } else {
+            Decision::Forbidden
         }
     }
 }
@@ -520,10 +263,6 @@ impl Auth {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn fast_hash(password: &str) -> String {
-        hash_password_with(password.as_bytes(), Params::new(64, 1, 1, None).unwrap()).unwrap()
-    }
 
     #[test]
     fn base64() {
@@ -593,8 +332,31 @@ mod tests {
     }
 
     #[test]
+    fn generated_tokens() {
+        let a = generate_token().unwrap();
+        assert_eq!(a.len(), 2 * TOKEN_BYTES);
+        assert!(a.len() >= MIN_TOKEN_LEN);
+        assert_ne!(a, generate_token().unwrap());
+    }
+
+    #[test]
+    fn token_hash() {
+        // SHA-256("abc"), FIPS 180-2 test vector.
+        assert_eq!(
+            hash_token(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let h = hash_token(b"abc");
+        assert_eq!(parse_digest(&h), Some(sha256(b"abc")));
+        assert_eq!(parse_digest(&h.to_uppercase()), None);
+        assert_eq!(parse_digest(&h[..63]), None);
+        assert!(digest_eq(&sha256(b"a"), &sha256(b"a")));
+        assert!(!digest_eq(&sha256(b"a"), &sha256(b"b")));
+    }
+
+    #[test]
     fn users_file() {
-        let h = fast_hash("pw");
+        let h = hash_token(b"token");
         let text = format!("# comment\n\nci-user:readwrite:{h}\ndeveloper:read:{h}\n");
         let users = parse_users(&text).unwrap();
         assert_eq!(users.len(), 2);
@@ -606,78 +368,14 @@ mod tests {
         assert!(parse_users(&format!(":read:{h}")).is_err());
         assert!(parse_users("ci-user:read:plaintext").is_err());
         assert!(parse_users(&format!("a:read:{h}\na:read:{h}")).is_err());
-        // Other algorithms are refused, including the old node's format.
+        // Earlier formats are refused: argon2id, and the old node's salt:hash.
         assert!(
-            parse_users("a:read:$argon2i$v=19$m=64,t=1,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA")
+            parse_users("a:read:$argon2id$v=19$m=64,t=1,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA")
                 .is_err()
         );
         assert!(parse_users("a:read:c29tZXNhbHQ=:c29tZWhhc2g=").is_err());
         // Errors point at the line but never repeat the hash.
         let err = parse_users(&format!("ok:read:{h}\nbad:nope:{h}")).unwrap_err();
-        assert!(err.contains("line 2") && !err.contains("argon2id"), "{err}");
-    }
-
-    #[test]
-    fn hashing_round_trip() {
-        let h = fast_hash("correct horse");
-        assert!(h.starts_with("$argon2id$v=19$m=64,t=1,p=1$"));
-        assert!(verify_password(b"correct horse", &h));
-        assert!(!verify_password(b"wrong", &h));
-        assert!(!verify_password(b"correct horse", "garbage"));
-        assert_ne!(h, fast_hash("correct horse"), "salts must differ");
-    }
-
-    #[test]
-    fn client_address() {
-        let lb: Vec<Cidr> = vec![Cidr::parse("10.0.3.0/24").unwrap()];
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        // Direct connection: the header is ignored entirely.
-        assert_eq!(
-            client_ip(ip("10.0.9.9"), Some(b"1.2.3.4"), &lb),
-            ip("10.0.9.9")
-        );
-        assert_eq!(client_ip(ip("10.0.9.9"), None, &lb), ip("10.0.9.9"));
-        // Through the load balancer: only the entry it appended counts.
-        assert_eq!(
-            client_ip(ip("10.0.3.39"), Some(b"203.0.113.7"), &lb),
-            ip("203.0.113.7")
-        );
-        assert_eq!(
-            client_ip(ip("10.0.3.39"), Some(b"1.1.1.1, 2.2.2.2,203.0.113.7"), &lb),
-            ip("203.0.113.7")
-        );
-        assert_eq!(
-            client_ip(ip("10.0.3.39"), Some(b"203.0.113.7:51234"), &lb),
-            ip("203.0.113.7")
-        );
-        assert_eq!(
-            client_ip(ip("10.0.3.39"), Some(b"2001:db8::1"), &lb),
-            ip("2001:db8::1")
-        );
-        // Unusable header from a trusted proxy falls back to the proxy itself.
-        assert_eq!(
-            client_ip(ip("10.0.3.39"), Some(b"unknown"), &lb),
-            ip("10.0.3.39")
-        );
-        assert_eq!(client_ip(ip("10.0.3.39"), None, &lb), ip("10.0.3.39"));
-        // No proxies configured: never trust the header.
-        assert_eq!(
-            client_ip(ip("10.0.3.39"), Some(b"203.0.113.7"), &[]),
-            ip("10.0.3.39")
-        );
-        // IPv4-mapped peers match IPv4 networks.
-        assert_eq!(
-            client_ip(ip("::ffff:10.0.3.39"), Some(b"203.0.113.7"), &lb),
-            ip("203.0.113.7")
-        );
-    }
-
-    #[test]
-    fn ipv6_clients_are_throttled_per_64() {
-        let a = throttle_key("2001:db8:1:2:aaaa::1".parse().unwrap());
-        let b = throttle_key("2001:db8:1:2:bbbb::2".parse().unwrap());
-        let c = throttle_key("2001:db8:1:3::1".parse().unwrap());
-        assert_eq!(a, b);
-        assert_ne!(a, c);
+        assert!(err.contains("line 2") && !err.contains(&h), "{err}");
     }
 }
