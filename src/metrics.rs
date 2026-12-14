@@ -69,9 +69,6 @@ pub struct Metrics {
     pub oldest_last_used: AtomicU64,
     rejected: [AtomicU64; 2],
     pub auth_failures: AtomicU64,
-    pub auth_throttled: AtomicU64,
-    pub auth_verifications: AtomicU64,
-    pub auth_busy: AtomicU64,
     pub connections_active: AtomicI64,
     pub disk_free: AtomicU64,
     pub disk_total: AtomicU64,
@@ -314,27 +311,6 @@ impl Metrics {
             "counter",
             "Requests with missing, malformed or wrong credentials.",
             n(&self.auth_failures),
-        );
-        simple(
-            &mut o,
-            "auth_verifications_total",
-            "counter",
-            "Password verifications run with argon2 (credentials not in the verification cache).",
-            n(&self.auth_verifications),
-        );
-        simple(
-            &mut o,
-            "auth_throttled_total",
-            "counter",
-            "Requests answered 429 by the failed-attempt throttle.",
-            n(&self.auth_throttled),
-        );
-        simple(
-            &mut o,
-            "auth_busy_total",
-            "counter",
-            "Requests answered 503 after waiting too long for a password verification slot.",
-            n(&self.auth_busy),
         );
         simple(
             &mut o,

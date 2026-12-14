@@ -15,13 +15,13 @@ use std::time::{Instant, SystemTime};
 use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::header::{
     ALLOW, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HeaderValue,
-    RETRY_AFTER, WWW_AUTHENTICATE,
+    WWW_AUTHENTICATE,
 };
 use hyper::http::request::Parts;
 use hyper::{Method, Request, Response, StatusCode};
 
 use crate::App;
-use crate::auth::{Decision, Role, client_ip};
+use crate::auth::{Decision, Role};
 use crate::body::{Body, CHUNK};
 use crate::index::Touch;
 use crate::log;
@@ -91,7 +91,7 @@ pub async fn handle(app: &Arc<App>, peer: IpAddr, req: Request<Incoming>) -> Res
     let (parts, body) = req.into_parts();
     let mut body = Some(body);
     let mut user = None;
-    let mut resp = route(app, peer, &parts, &mut body, &mut user).await;
+    let mut resp = route(app, &parts, &mut body, &mut user).await;
 
     // A response decided without reading the request body (every check
     // runs before the body is polled). A small body that is already
@@ -142,7 +142,6 @@ pub async fn handle(app: &Arc<App>, peer: IpAddr, req: Request<Incoming>) -> Res
 
 async fn route(
     app: &Arc<App>,
-    peer: IpAddr,
     parts: &Parts,
     body: &mut Option<Incoming>,
     user: &mut Option<Arc<str>>,
@@ -154,7 +153,7 @@ async fn route(
         "/ping" | "/health" | "/cache-node-info/health" => method_not_allowed("GET, HEAD"),
         path => match path.strip_prefix("/cache/") {
             Some(key) => {
-                let mut resp = cache(app, peer, parts, key, body, user).await;
+                let mut resp = cache(app, parts, key, body, user).await;
                 if let Ok(v) = HeaderValue::from_str(&app.cfg.max_artifact_size.to_string()) {
                     resp.headers_mut().insert(MAX_ENTRY_SIZE_HEADER, v);
                 }
@@ -183,7 +182,6 @@ fn health(app: &App) -> Response<Body> {
 
 async fn cache(
     app: &Arc<App>,
-    peer: IpAddr,
     parts: &Parts,
     key: &str,
     body: &mut Option<Incoming>,
@@ -200,19 +198,8 @@ async fn cache(
         return text(StatusCode::BAD_REQUEST, "invalid cache key\n");
     }
     // 3. Authentication and authorization.
-    let forwarded = parts
-        .headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .next_back()
-        .map(|v| v.as_bytes());
-    let client = client_ip(peer, forwarded, &app.cfg.trusted_proxies);
     let credentials = parts.headers.get(AUTHORIZATION).map(|v| v.as_bytes());
-    match app
-        .auth
-        .check(credentials, client, needed, &app.metrics)
-        .await
-    {
+    match app.auth.check(credentials, needed, &app.metrics) {
         Decision::Allow(name) => *user = name,
         Decision::Unauthorized => {
             let mut resp = text(StatusCode::UNAUTHORIZED, "authentication required\n");
@@ -223,18 +210,6 @@ async fn cache(
             return resp;
         }
         Decision::Forbidden => return text(StatusCode::FORBIDDEN, "write access required\n"),
-        Decision::Throttled(retry_after) => {
-            let mut resp = text(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts\n");
-            resp.headers_mut()
-                .insert(RETRY_AFTER, HeaderValue::from(retry_after));
-            return resp;
-        }
-        Decision::Busy => {
-            let mut resp = text(StatusCode::SERVICE_UNAVAILABLE, "authentication is busy\n");
-            resp.headers_mut()
-                .insert(RETRY_AFTER, HeaderValue::from(1u64));
-            return resp;
-        }
     }
     match parts.method {
         Method::PUT => put(app, parts, key, body).await,

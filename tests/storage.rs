@@ -433,45 +433,61 @@ async fn killed_during_uploads_serves_no_partial_entry_after_restart() {
 }
 
 #[tokio::test]
-async fn hash_password_and_healthcheck_subcommands() {
+async fn hash_token_and_healthcheck_subcommands() {
     use apps_infra_mobile_build_cache_server::auth;
     use tokio::io::AsyncWriteExt;
 
-    let mut child = tokio::process::Command::new(BIN)
-        .args(["hash-password", "ci-user", "readwrite"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
+    let run = |args: &'static [&'static str], stdin: Vec<u8>| async move {
+        let mut child = tokio::process::Command::new(BIN)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&stdin).await.unwrap();
+        child.wait_with_output().await.unwrap()
+    };
+    let out = run(&["generate-token"], Vec::new()).await;
+    assert!(out.status.success());
+    let token = String::from_utf8(out.stdout)
         .unwrap()
-        .write_all(b"s3cret pass\n")
-        .await
-        .unwrap();
-    let out = child.wait_with_output().await.unwrap();
+        .trim_end()
+        .to_string();
+    assert_eq!(token.len(), 64, "{token:?}");
+    let out = run(
+        &["hash-token", "ci-user", "readwrite"],
+        format!("{token}\n").into_bytes(),
+    )
+    .await;
     assert!(out.status.success());
     let line = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        line.starts_with("ci-user:readwrite:$argon2id$v=19$m=19456,t=2,p=1$"),
-        "{line}"
+    // The trailing newline was not hashed as part of the token, and the
+    // printed line is a valid users file.
+    assert_eq!(
+        line,
+        format!("ci-user:readwrite:{}\n", auth::hash_token(token.as_bytes()))
     );
-    // The printed line is a valid users file, and the trailing newline was
-    // not hashed as part of the password.
-    assert_eq!(auth::parse_users(&line).unwrap().len(), 1);
-    let hash = line.trim_end().splitn(3, ':').nth(2).unwrap();
-    assert!(auth::verify_password(b"s3cret pass", hash));
-    assert!(!auth::verify_password(b"s3cret pass\n", hash));
+    assert_eq!(auth::count_users(&line), Ok(1));
+
+    // A short token is refused: the security model relies on long random tokens.
+    let out = run(
+        &["hash-token", "ci-user", "readwrite"],
+        b"s3cret pass\n".to_vec(),
+    )
+    .await;
+    assert!(!out.status.success());
 
     for bad in [
-        &["hash-password", "a:b", "read"][..],
-        &["hash-password", "user", "admin"],
+        &["hash-token", "a:b", "read"][..],
+        &["hash-token", "user", "admin"],
+        &["hash-password", "user", "read"],
         &["frobnicate"],
     ] {
         let out = tokio::process::Command::new(BIN)
             .args(bad)
             .stdin(Stdio::null())
+            .stderr(Stdio::null())
             .output()
             .await
             .unwrap();
