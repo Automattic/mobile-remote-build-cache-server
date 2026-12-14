@@ -30,7 +30,7 @@ docker run -d --name build-cache --restart always \
   apps-infra-mobile-build-cache-server
 ```
 
-The image is `scratch` plus one static binary (about 1 MB) and runs as `5000:5000`. The data directory must be writable by that user. `--ulimit nofile` covers connections plus open files; the default cap is 1024 connections.
+The image is `scratch` plus one static binary (about 1 MB) and runs as `5000:5000`. The data directory must be writable by that user. `--ulimit nofile` covers connections plus open files; keep it well above the connection cap (`MAX_CONNECTIONS` in `src/config.rs`).
 
 Clients need no change. For reference:
 
@@ -84,7 +84,7 @@ Admin listener (`CACHE_ADMIN_LISTEN`, default port 9090): `GET /metrics` only. K
 
 Keys must match `^[0-9a-f]{32,128}$`; anything else is `400`. Every cache response carries `X-Max-Entry-Size-Bytes`.
 
-**Uploads that are not kept still get `200`.** For Gradle, any status other than `2xx` or `404` disables the remote cache for the rest of the build. So an upload over `CACHE_MAX_ARTIFACT_SIZE`, or one that cannot fit on the volume, is read and dropped and answered `200`, as the old node does. With `Expect: 100-continue` the `200` is sent before the body. Each one is counted in `rejected_uploads_total` and logged with key and size, because the client cannot tell. Only an upload past `CACHE_DISCARD_CEILING` gets `413` and a closed connection.
+**Uploads that are not kept still get `200`.** For Gradle, any status other than `2xx` or `404` disables the remote cache for the rest of the build. So an upload over `CACHE_MAX_ARTIFACT_SIZE`, or one that cannot fit on the volume, is read and dropped and answered `200`, as the old node does. With `Expect: 100-continue` the `200` is sent before the body. Each one is counted in `rejected_uploads_total` and logged with key and size, because the client cannot tell. Only an upload past `DISCARD_CEILING_FACTOR` times `CACHE_MAX_ARTIFACT_SIZE` gets `413` and a closed connection.
 
 A response sent without reading the request body (a failed login on a large `PUT`, for example) carries `Connection: close`.
 
@@ -101,18 +101,11 @@ Environment variables only. An invalid value or an unknown `CACHE_*` variable st
 | `CACHE_MAX_AGE` | none | Evict entries unused for this long, for example `30d` |
 | `CACHE_MIN_FREE_SPACE` | `1GiB` | Free space to keep on the volume: a size, a percentage such as `10%`, or `none` |
 | `CACHE_MAX_ARTIFACT_SIZE` | `100MiB` | Largest upload that is stored |
-| `CACHE_DISCARD_CEILING` | 4 × artifact size | Largest rejected upload that is still read and answered `200` |
-| `CACHE_EVICTION_INTERVAL` | `60s` | Time between background eviction passes |
-| `CACHE_EVICTION_LOW_WATERMARK` | `98%` | Size eviction stops at this fraction of `CACHE_MAX_SIZE` |
-| `CACHE_FSYNC` | `true` | Sync uploads to disk before publishing them |
-| `CACHE_TOUCH_INTERVAL` | `1h` | Minimum time between writing an entry's last-use time to disk |
 | `CACHE_USERS_FILE` | none | Path to the users file |
 | `CACHE_ANONYMOUS_ACCESS` | `none` | `none`, `read`, or `readwrite` |
-| `CACHE_MAX_CONNECTIONS` | `1024` | Concurrent connections; more wait in the accept backlog |
-| `CACHE_HEADER_TIMEOUT` | `10s` | Time allowed to receive a request head |
-| `CACHE_IDLE_TIMEOUT` | `75s` | Longest pause in a transfer or between requests. Keep it above the load balancer's idle timeout (60 s in production), or clients see sporadic `502` |
-| `CACHE_SHUTDOWN_TIMEOUT` | `30s` | Grace period for requests in flight on `SIGTERM` |
 | `CACHE_ACCESS_LOG` | `false` | One log line per request |
+
+Everything else is a constant in `src/config.rs`, documented there: the eviction interval and low watermark, how often last-use times are written to disk, the oversized-upload ceiling, the connection cap, the header, idle and shutdown timeouts, and syncing uploads to disk (always on). Setting one of the former variables for these (`CACHE_FSYNC`, `CACHE_IDLE_TIMEOUT`, …) stops startup as an unknown variable.
 
 Sizes take `B`, `KiB`, `MiB`, `GiB`, `TiB` (also `K`, `M`, `G`, `T`; `KB`/`MB`/`GB` are powers of 1000). Durations need a unit: `ms`, `s`, `m`, `h`, `d`. At least one of `CACHE_MAX_SIZE`, `CACHE_MAX_AGE`, `CACHE_MIN_FREE_SPACE` must be set.
 
@@ -136,12 +129,12 @@ CACHE_USERS_FILE=<mounted secret with ci-user (readwrite) and developer (read)>
 This is the old node's `artifacts-v2` layout, so the server can be pointed at the existing volume.
 
 - **Uploads** go to a temp file, are synced, then renamed into place. A crash or a dropped connection never leaves a partial entry visible.
-- **Last use** is kept in memory and written to the file's modification time at most once per `CACHE_TOUCH_INTERVAL`. At startup the index is rebuilt from file sizes and modification times. Entries from the old node carry their store time, so the first eviction passes after migration go by age rather than use.
+- **Last use** is kept in memory and written to the file's modification time at most once per `TOUCH_INTERVAL`. At startup the index is rebuilt from file sizes and modification times. Entries from the old node carry their store time, so the first eviction passes after migration go by age rather than use.
 - **Index memory** is roughly 100 bytes per entry. With 181,000 entries the whole process used 23 MiB on Linux.
 - **During the startup scan** requests are served from disk and uploads are accepted; only eviction waits, and `/health` answers `503` until the scan ends. Scanning 181,000 files took 0.3 s on a warm page cache.
 - **After the scan** a key that is not in the index is a miss without touching the disk. A file copied into the data directory by hand is not served until the next restart.
 - **Stray files** (names that are not valid keys, files in the wrong shard directory) are never served and never deleted. They are counted in the `invalid_files` metric.
-- **Eviction** runs every `CACHE_EVICTION_INTERVAL` and immediately when an upload takes the cache over `CACHE_MAX_SIZE`. Each pass removes entries unused for longer than `CACHE_MAX_AGE`, then least recently used entries down to the low watermark, then least recently used entries until `CACHE_MIN_FREE_SPACE` is restored.
+- **Eviction** runs every `EVICTION_INTERVAL` and immediately when an upload takes the cache over `CACHE_MAX_SIZE`. Each pass removes entries unused for longer than `CACHE_MAX_AGE`, then least recently used entries down to the low watermark, then least recently used entries until `CACHE_MIN_FREE_SPACE` is restored.
 - If uploads outrun eviction and the volume fills, the affected uploads are discarded with `200` (`rejected_uploads_total{reason="no_space"}`).
 
 ## Observability
@@ -218,7 +211,7 @@ groups:
 
 ## Performance
 
-All figures are from 2026-11-23 on a laptop (Apple M4 Pro, Docker Linux VM), not on the production instance type. `gradle/build-cache-node:20.2` (the production digest) exists only for amd64, so it ran emulated; this server was measured both emulated (amd64) and native (arm64). Each figure is one run. Read them as rough ratios: the JVM pays more for emulation and warm-up than a native binary does, and whether the old node syncs uploads to disk is not known (its upload speeds suggest it does not).
+All figures are from 2026-11-23 on a laptop (Apple M4 Pro, Docker Linux VM), not on the production instance type. `gradle/build-cache-node:20.2` (the production digest) exists only for amd64, so it ran emulated; this server was measured both emulated (amd64) and native (arm64). Each figure is one run. Read them as rough ratios: the JVM pays more for emulation and warm-up than a native binary does, and whether the old node syncs uploads to disk is not known (its upload speeds suggest it does not). Uploads are now always synced; the fsync-off rows show what that costs.
 
 ### Mixed load
 
@@ -274,7 +267,7 @@ cargo test --locked                      # unit and integration tests (73)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 tests/gradle-project/run.sh [gradle…]    # real Gradle: push, pull from a second checkout, oversized outputs
-examples/loadtest.sh [true|false]        # load test, fsync on or off
+examples/loadtest.sh [seconds] [connections]  # load test
 cargo deny check && cargo audit          # supply chain; configuration in deny.toml
 ```
 
@@ -287,8 +280,7 @@ cargo deny check && cargo audit          # supply chain; configuration in deny.t
 
 ## Implementation notes
 
-- **Header timeout.** hyper's own header timeout also counts keep-alive idle time, which would close the load balancer's pooled connections after 10 s. The timeouts are implemented on the socket instead: 10 s for a request head once its first byte arrives (or from connect, for the first request), 75 s of inactivity otherwise.
-- **Extra variables:** `CACHE_DISCARD_CEILING`, `CACHE_EVICTION_LOW_WATERMARK`, `CACHE_TOUCH_INTERVAL`.
+- **Header timeout.** hyper's own header timeout also counts keep-alive idle time, which would close the load balancer's pooled connections after 10 s. The timeouts are implemented on the socket instead: `HEADER_TIMEOUT` for a request head once its first byte arrives (or from connect, for the first request), `IDLE_TIMEOUT` of inactivity otherwise.
 - **Extra metrics:** `eviction_errors_total`, `invalid_files`, `healthy`.
 - **`SIGHUP` reload** of the users file is implemented.
 - **Storage faults other than a full disk** answer `500`. Only "too large" and "no space" are soft-rejected.
@@ -298,7 +290,7 @@ cargo deny check && cargo audit          # supply chain; configuration in deny.t
 
 These need the production environment and are not done:
 
-- Run the load test on the production instance type and EBS volume, with and without fsync.
+- Run the load test on the production instance type and EBS volume.
 - Rehearse the migration on a volume restored from the snapshot, and note the startup scan time on cold disks.
 - Run the Gradle regression with the exact Gradle versions production builds use (9.8.2 was the newest available here).
 - Set up CI, including `cargo deny` and `cargo audit`.
