@@ -543,6 +543,12 @@ async fn refuses_to_start_on_bad_configuration() {
         !ok && err.contains("unknown configuration variable CACHE_MAX_SISE"),
         "{err}"
     );
+    // Settings that are now fixed constants are refused, not silently ignored.
+    let (ok, err) = run(&[("CACHE_MAX_SIZE", "1GiB"), ("CACHE_FSYNC", "false")]).await;
+    assert!(
+        !ok && err.contains("unknown configuration variable CACHE_FSYNC"),
+        "{err}"
+    );
     let (ok, err) = run(&[("CACHE_USERS_FILE", "/nonexistent/users")]).await;
     assert!(!ok && err.contains("users file"), "{err}");
 }
