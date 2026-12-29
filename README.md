@@ -277,10 +277,9 @@ cargo deny check                         # supply chain; configuration in deny.t
 
 ### Releasing
 
-1. Set `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and merge.
-2. Tag that commit on `trunk` with the same version and push the tag: `git tag v0.1.0 && git push origin v0.1.0`.
+Tag a commit on `trunk` and push the tag: `git tag v0.1.0 && git push origin v0.1.0`. The version comes from the tag; `Cargo.toml` has none, so other builds report `0.0.0`.
 
-`.github/workflows/release.yml` repeats the CI checks, then publishes `ghcr.io/automattic/mobile-remote-build-cache-server` for amd64 and arm64, tagged `0.1.0`, `0.1` and `latest`. A tag that does not match `Cargo.toml` fails.
+`.github/workflows/release.yml` repeats the CI checks, then publishes `ghcr.io/automattic/mobile-remote-build-cache-server` for amd64 and arm64, tagged `0.1.0`, `0.1` and `latest`.
 
 ## Implementation notes
 

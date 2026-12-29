@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "apps-infra-mobile-build-cache-server"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "getrandom",
  "hyper",

@@ -23,14 +23,11 @@ jobs:
         with:
           persist-credentials: false
 
-      # The binary reports the Cargo.toml version in its logs and metrics.
-      - name: Check that the tag matches Cargo.toml
+      # Cargo.toml has no version; the binary reports this one in its logs and metrics.
+      - name: Set the version from the tag
         run: |
-          version="$(cargo pkgid | sed 's/.*[@#]//')"
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
-            exit 1
-          fi
+          sed -i "s/^\[package\]/&\nversion = \"${GITHUB_REF_NAME#v}\"/" Cargo.toml
+          cargo update --workspace
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
