@@ -162,32 +162,8 @@ fn log_config(cfg: &Config, users: usize) {
             ),
             ("min_free_space", (&min_free).into()),
             ("max_artifact_size_bytes", cfg.max_artifact_size.into()),
-            ("discard_ceiling_bytes", cfg.discard_ceiling.into()),
-            (
-                "eviction_interval_seconds",
-                cfg.eviction_interval.as_secs().into(),
-            ),
-            ("eviction_low_watermark", cfg.eviction_low_watermark.into()),
-            ("fsync", cfg.fsync.into()),
-            (
-                "touch_interval_seconds",
-                cfg.touch_interval.as_secs().into(),
-            ),
             ("users", users.into()),
             ("anonymous_access", anonymous.into()),
-            ("max_connections", cfg.max_connections.into()),
-            (
-                "header_timeout_ms",
-                (cfg.header_timeout.as_millis() as u64).into(),
-            ),
-            (
-                "idle_timeout_ms",
-                (cfg.idle_timeout.as_millis() as u64).into(),
-            ),
-            (
-                "shutdown_timeout_ms",
-                (cfg.shutdown_timeout.as_millis() as u64).into(),
-            ),
             ("access_log", cfg.access_log.into()),
         ],
     );

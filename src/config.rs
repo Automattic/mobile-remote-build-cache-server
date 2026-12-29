@@ -29,6 +29,35 @@ impl FreeSpace {
     }
 }
 
+const GIB: u64 = 1 << 30;
+const MIB: u64 = 1 << 20;
+
+// Fixed settings. They are not read from the environment: production has no
+// reason to change them. They stay fields of `Config` only so tests can
+// shorten timeouts and shrink limits.
+
+/// A rejected upload up to this many times `CACHE_MAX_ARTIFACT_SIZE` is still
+/// read and answered `200`; anything larger gets `413` and a closed connection.
+pub const DISCARD_CEILING_FACTOR: u64 = 4;
+/// Time between background eviction passes.
+pub const EVICTION_INTERVAL: Duration = Duration::from_secs(60);
+/// Size eviction stops at this fraction of `CACHE_MAX_SIZE`.
+pub const EVICTION_LOW_WATERMARK: f64 = 0.98;
+/// Minimum time between writing an entry's last-use time to its file.
+pub const TOUCH_INTERVAL: Duration = Duration::from_secs(3600);
+/// Concurrent connections on the cache listener; more wait in the backlog.
+pub const MAX_CONNECTIONS: usize = 1024;
+/// Time allowed to receive a request head.
+pub const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest pause in a transfer or between requests. Must stay above the
+/// load balancer's idle timeout (60 s on `gradle-public-cache`), or clients
+/// see sporadic `502`.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+/// Grace period for requests in flight on `SIGTERM`.
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+const DEFAULT_MAX_ARTIFACT_SIZE: u64 = 100 * MIB;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: SocketAddr,
@@ -38,25 +67,28 @@ pub struct Config {
     pub max_age: Option<Duration>,
     pub min_free_space: Option<FreeSpace>,
     pub max_artifact_size: u64,
-    /// Hard ceiling for draining a rejected upload before answering 413.
-    pub discard_ceiling: u64,
-    pub eviction_interval: Duration,
-    /// Size eviction stops at this fraction of `max_size`.
-    pub eviction_low_watermark: f64,
-    pub fsync: bool,
-    /// Minimum time between persisting an entry's last-use time to disk.
-    pub touch_interval: Duration,
     pub users_file: Option<PathBuf>,
     pub anonymous_access: Access,
+    pub access_log: bool,
+    /// `DISCARD_CEILING_FACTOR` times `max_artifact_size`.
+    pub discard_ceiling: u64,
+    /// See the constants of the same name.
+    pub eviction_interval: Duration,
+    pub eviction_low_watermark: f64,
+    pub touch_interval: Duration,
     pub max_connections: usize,
     pub header_timeout: Duration,
     pub idle_timeout: Duration,
     pub shutdown_timeout: Duration,
-    pub access_log: bool,
+    /// Sync uploads to disk before publishing them. Always on in production:
+    /// entries are compressed archives, and a truncated one served after a
+    /// crash fails a build instead of just missing. Tests turn it off for speed.
+    pub fsync: bool,
 }
 
 /// Every variable the server reads. Anything else starting with `CACHE_` is a
-/// startup error, so a typo cannot silently leave a limit unset.
+/// startup error, so a typo, or a variable that is no longer supported,
+/// cannot silently leave a limit unset.
 pub const KNOWN_VARS: &[&str] = &[
     "CACHE_LISTEN",
     "CACHE_ADMIN_LISTEN",
@@ -65,22 +97,10 @@ pub const KNOWN_VARS: &[&str] = &[
     "CACHE_MAX_AGE",
     "CACHE_MIN_FREE_SPACE",
     "CACHE_MAX_ARTIFACT_SIZE",
-    "CACHE_DISCARD_CEILING",
-    "CACHE_EVICTION_INTERVAL",
-    "CACHE_EVICTION_LOW_WATERMARK",
-    "CACHE_FSYNC",
-    "CACHE_TOUCH_INTERVAL",
     "CACHE_USERS_FILE",
     "CACHE_ANONYMOUS_ACCESS",
-    "CACHE_MAX_CONNECTIONS",
-    "CACHE_HEADER_TIMEOUT",
-    "CACHE_IDLE_TIMEOUT",
-    "CACHE_SHUTDOWN_TIMEOUT",
     "CACHE_ACCESS_LOG",
 ];
-
-const GIB: u64 = 1 << 30;
-const MIB: u64 = 1 << 20;
 
 impl Default for Config {
     fn default() -> Self {
@@ -91,19 +111,19 @@ impl Default for Config {
             max_size: None,
             max_age: None,
             min_free_space: Some(FreeSpace::Bytes(GIB)),
-            max_artifact_size: 100 * MIB,
-            discard_ceiling: 400 * MIB,
-            eviction_interval: Duration::from_secs(60),
-            eviction_low_watermark: 0.98,
-            fsync: true,
-            touch_interval: Duration::from_secs(3600),
+            max_artifact_size: DEFAULT_MAX_ARTIFACT_SIZE,
             users_file: None,
             anonymous_access: Access::None,
-            max_connections: 1024,
-            header_timeout: Duration::from_secs(10),
-            idle_timeout: Duration::from_secs(75),
-            shutdown_timeout: Duration::from_secs(30),
             access_log: false,
+            discard_ceiling: DEFAULT_MAX_ARTIFACT_SIZE * DISCARD_CEILING_FACTOR,
+            eviction_interval: EVICTION_INTERVAL,
+            eviction_low_watermark: EVICTION_LOW_WATERMARK,
+            touch_interval: TOUCH_INTERVAL,
+            max_connections: MAX_CONNECTIONS,
+            header_timeout: HEADER_TIMEOUT,
+            idle_timeout: IDLE_TIMEOUT,
+            shutdown_timeout: SHUTDOWN_TIMEOUT,
+            fsync: true,
         }
     }
 }
@@ -166,29 +186,7 @@ impl Config {
                 return Err("CACHE_MAX_ARTIFACT_SIZE: must be greater than zero".into());
             }
         }
-        c.discard_ceiling = match var("CACHE_DISCARD_CEILING") {
-            Some(v) => field("CACHE_DISCARD_CEILING", parse_size(&v))?,
-            None => c.max_artifact_size.saturating_mul(4),
-        };
-        if c.discard_ceiling < c.max_artifact_size {
-            return Err("CACHE_DISCARD_CEILING: must not be below CACHE_MAX_ARTIFACT_SIZE".into());
-        }
-        if let Some(v) = var("CACHE_EVICTION_INTERVAL") {
-            c.eviction_interval = field("CACHE_EVICTION_INTERVAL", parse_positive_duration(&v))?;
-        }
-        if let Some(v) = var("CACHE_EVICTION_LOW_WATERMARK") {
-            c.eviction_low_watermark =
-                field("CACHE_EVICTION_LOW_WATERMARK", parse_percent(&v))? / 100.0;
-            if !(0.01..=1.0).contains(&c.eviction_low_watermark) {
-                return Err("CACHE_EVICTION_LOW_WATERMARK: must be between 1% and 100%".into());
-            }
-        }
-        if let Some(v) = var("CACHE_FSYNC") {
-            c.fsync = field("CACHE_FSYNC", parse_bool(&v))?;
-        }
-        if let Some(v) = var("CACHE_TOUCH_INTERVAL") {
-            c.touch_interval = field("CACHE_TOUCH_INTERVAL", parse_duration(&v))?;
-        }
+        c.discard_ceiling = c.max_artifact_size.saturating_mul(DISCARD_CEILING_FACTOR);
         if let Some(v) = var("CACHE_USERS_FILE") {
             c.users_file = Some(PathBuf::from(v));
         }
@@ -203,18 +201,6 @@ impl Config {
                     ));
                 }
             };
-        }
-        if let Some(v) = var("CACHE_MAX_CONNECTIONS") {
-            c.max_connections = field("CACHE_MAX_CONNECTIONS", parse_count(&v))?;
-        }
-        if let Some(v) = var("CACHE_HEADER_TIMEOUT") {
-            c.header_timeout = field("CACHE_HEADER_TIMEOUT", parse_positive_duration(&v))?;
-        }
-        if let Some(v) = var("CACHE_IDLE_TIMEOUT") {
-            c.idle_timeout = field("CACHE_IDLE_TIMEOUT", parse_positive_duration(&v))?;
-        }
-        if let Some(v) = var("CACHE_SHUTDOWN_TIMEOUT") {
-            c.shutdown_timeout = field("CACHE_SHUTDOWN_TIMEOUT", parse_duration(&v))?;
         }
         if let Some(v) = var("CACHE_ACCESS_LOG") {
             c.access_log = field("CACHE_ACCESS_LOG", parse_bool(&v))?;
@@ -232,7 +218,7 @@ impl Config {
             );
         }
         if self.max_connections > (u32::MAX >> 3) as usize {
-            return Err("CACHE_MAX_CONNECTIONS: too large".into());
+            return Err("max_connections: too large".into());
         }
         Ok(())
     }
@@ -316,14 +302,6 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("duration out of range: {s:?}"))
 }
 
-fn parse_positive_duration(s: &str) -> Result<Duration, String> {
-    let d = parse_duration(s)?;
-    if d.is_zero() {
-        return Err("must be greater than zero".into());
-    }
-    Ok(d)
-}
-
 fn parse_percent(s: &str) -> Result<f64, String> {
     let num = s.trim().strip_suffix('%').unwrap_or(s).trim();
     let ok_chars = !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit() || b == b'.');
@@ -353,13 +331,6 @@ fn parse_bool(s: &str) -> Result<bool, String> {
         "true" | "1" | "yes" | "on" => Ok(true),
         "false" | "0" | "no" | "off" => Ok(false),
         _ => Err(format!("expected true or false, got {s:?}")),
-    }
-}
-
-fn parse_count(s: &str) -> Result<usize, String> {
-    match s.parse::<usize>() {
-        Ok(n) if n > 0 => Ok(n),
-        _ => Err(format!("expected a positive integer, got {s:?}")),
     }
 }
 
@@ -441,14 +412,13 @@ mod tests {
             ("CACHE_MAX_ARTIFACT_SIZE", "1000MiB"),
             ("CACHE_ADMIN_LISTEN", ""),
             ("CACHE_ANONYMOUS_ACCESS", "read"),
-            ("CACHE_FSYNC", "false"),
         ])
         .unwrap();
         assert_eq!(c.max_size, Some(90 << 30));
         assert_eq!(c.discard_ceiling, 4000 << 20);
         assert_eq!(c.admin_listen, None);
         assert_eq!(c.anonymous_access, Access::Read);
-        assert!(!c.fsync);
+        assert_eq!(c.idle_timeout, IDLE_TIMEOUT);
     }
 
     #[test]
@@ -456,11 +426,8 @@ mod tests {
         assert!(cfg(&[("CACHE_LISTEN", "nope")]).is_err());
         assert!(cfg(&[("CACHE_MAX_SIZE", "lots")]).is_err());
         assert!(cfg(&[("CACHE_MAX_SIZE", "0")]).is_err());
-        assert!(cfg(&[("CACHE_FSYNC", "maybe")]).is_err());
+        assert!(cfg(&[("CACHE_ACCESS_LOG", "maybe")]).is_err());
         assert!(cfg(&[("CACHE_ANONYMOUS_ACCESS", "admin")]).is_err());
-        assert!(cfg(&[("CACHE_MAX_CONNECTIONS", "0")]).is_err());
-        assert!(cfg(&[("CACHE_IDLE_TIMEOUT", "75")]).is_err());
-        assert!(cfg(&[("CACHE_DISCARD_CEILING", "1MiB")]).is_err());
         let err = cfg(&[("CACHE_MAX_AGE", "soon")]).unwrap_err();
         assert!(err.starts_with("CACHE_MAX_AGE:"), "{err}");
     }
