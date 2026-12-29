@@ -263,20 +263,22 @@ Median time for a single `PUT` and a single `GET` over loopback, file in the pag
 ## Development
 
 ```sh
-cargo test --locked                      # unit and integration tests (73)
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
 tests/gradle-project/run.sh [gradle…]    # real Gradle: push, pull from a second checkout, oversized outputs
 examples/loadtest.sh [seconds] [connections]  # load test
-cargo deny check && cargo audit          # supply chain; configuration in deny.toml
+cargo deny check                         # supply chain; configuration in deny.toml
 ```
 
 - The integration tests start the server in-process on a temp directory and talk to it over raw sockets. `tests/storage.rs` also runs the real binary, including killing it mid-upload.
 - `tests/gradle-project/run.sh` takes one Gradle executable per version to test. It passed with Gradle 8.13 and 9.8.2. Run it with the versions production builds use.
 - The Rust version is pinned in `rust-toolchain.toml` and in the `Dockerfile`; change both together.
 - `unsafe` is forbidden crate-wide. Direct dependencies are listed with their reason in `Cargo.toml`.
-- `cargo deny check` and `cargo audit` passed on 2026-11-23 with 46 crates. Replacing argon2 with sha2 brought `Cargo.lock` to 40 crates; re-run both before release.
-- No CI pipeline is set up yet. It should run the commands above with `--locked`.
+- CI (`.github/workflows/ci.yml`) runs on pull requests and on `trunk`: formatting, lints and tests (the commands are in the `check` job), the Gradle test, `cargo deny`, and a Docker build. `cargo deny` checks the RustSec advisories, so `cargo audit` is not run separately.
+
+### Releasing
+
+Tag a commit on `trunk` and push the tag: `git tag v0.1.0 && git push origin v0.1.0`. The version comes from the tag; `Cargo.toml` has none, so other builds report `0.0.0`.
+
+`.github/workflows/release.yml` repeats the CI checks, then publishes `ghcr.io/automattic/mobile-remote-build-cache-server` for amd64 and arm64, tagged `0.1.0`, `0.1` and `latest`.
 
 ## Implementation notes
 
@@ -293,4 +295,3 @@ These need the production environment and are not done:
 - Run the load test on the production instance type and EBS volume.
 - Rehearse the migration on a volume restored from the snapshot, and note the startup scan time on cold disks.
 - Run the Gradle regression with the exact Gradle versions production builds use (9.8.2 was the newest available here).
-- Set up CI, including `cargo deny` and `cargo audit`.

@@ -1,6 +1,6 @@
 # cargo-deny configuration.
 #   cargo deny check
-# Run it in CI together with `cargo audit`.
+# CI runs it on every pull request.
 
 [graph]
 # Only the platforms the server ships for.
