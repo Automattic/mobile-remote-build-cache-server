@@ -263,7 +263,6 @@ Median time for a single `PUT` and a single `GET` over loopback, file in the pag
 ## Development
 
 ```sh
-scripts/check.sh                         # formatting, lints, unit and integration tests
 tests/gradle-project/run.sh [gradle…]    # real Gradle: push, pull from a second checkout, oversized outputs
 examples/loadtest.sh [seconds] [connections]  # load test
 cargo deny check                         # supply chain; configuration in deny.toml
@@ -273,7 +272,7 @@ cargo deny check                         # supply chain; configuration in deny.t
 - `tests/gradle-project/run.sh` takes one Gradle executable per version to test. It passed with Gradle 8.13 and 9.8.2. Run it with the versions production builds use.
 - The Rust version is pinned in `rust-toolchain.toml` and in the `Dockerfile`; change both together.
 - `unsafe` is forbidden crate-wide. Direct dependencies are listed with their reason in `Cargo.toml`.
-- CI (`.github/workflows/ci.yml`) runs all of these except the load test, plus a Docker build, on pull requests and on `trunk`. `cargo deny` checks the RustSec advisories, so `cargo audit` is not run separately.
+- CI (`.github/workflows/ci.yml`) runs on pull requests and on `trunk`: formatting, lints and tests (the commands are in the `check` job), the Gradle test, `cargo deny`, and a Docker build. `cargo deny` checks the RustSec advisories, so `cargo audit` is not run separately.
 
 ### Releasing
 
