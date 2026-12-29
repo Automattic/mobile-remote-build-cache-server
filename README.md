@@ -1,9 +1,9 @@
 # apps-infra-mobile-build-cache-server
 
-A small Gradle remote build cache server. It replaces `gradle/build-cache-node` as a drop-in: same URL layout, same on-disk format, same usernames and passwords.
+A small Gradle remote build cache server. It replaces `gradle/build-cache-node`: same URL layout and on-disk format, so clients only need new credentials.
 
 - Stores each entry as one file on local disk and streams bodies in both directions.
-- HTTP Basic authentication with `read` and `readwrite` roles, argon2id password hashes.
+- HTTP Basic authentication with `read` and `readwrite` roles and long random access tokens.
 - Evicts by age since last use, by total size, and by free disk space.
 - `/health`, `/ping`, and Prometheus metrics on a separate listener.
 - No TLS, no UI, no clustering. A load balancer terminates TLS.
@@ -13,9 +13,11 @@ A small Gradle remote build cache server. It replaces `gradle/build-cache-node` 
 ```sh
 docker build -t apps-infra-mobile-build-cache-server .
 
-# One line per user: username:role:argon2id-hash. The password is read from stdin.
-printf '%s' "$CI_PASSWORD"  | docker run --rm -i apps-infra-mobile-build-cache-server hash-password ci-user readwrite >  users
-printf '%s' "$DEV_PASSWORD" | docker run --rm -i apps-infra-mobile-build-cache-server hash-password developer read     >> users
+# One line per user: username:role:sha256-of-token. The token is read from stdin.
+CI_TOKEN="$(docker run --rm apps-infra-mobile-build-cache-server generate-token)"
+DEV_TOKEN="$(docker run --rm apps-infra-mobile-build-cache-server generate-token)"
+printf '%s' "$CI_TOKEN"  | docker run --rm -i apps-infra-mobile-build-cache-server hash-token ci-user readwrite >  users
+printf '%s' "$DEV_TOKEN" | docker run --rm -i apps-infra-mobile-build-cache-server hash-token developer read     >> users
 
 docker run -d --name build-cache --restart always \
   --read-only --ulimit nofile=65536:65536 \
@@ -55,19 +57,16 @@ buildCache {
 
 - **Write access is the trust boundary.** Anyone who can write can replace build outputs for everyone who reads. Give `readwrite` to CI only and `read` to developer machines.
 - **A `read` user must not push.** A `PUT` from a `read` user gets `403`, and Gradle then disables the remote cache for the rest of that build. Set `isPush = false` for read-only users.
-- The users file is read at startup and again on `SIGHUP` (`docker kill -s HUP build-cache`). A reload drops every remembered login, so removed users and changed passwords stop working at once. A file that fails to parse is refused and the current users stay.
+- The users file is read at startup and again on `SIGHUP` (`docker kill -s HUP build-cache`). Removed users and changed tokens stop working at once. A file that fails to parse is refused and the current users stay.
 - `CACHE_ANONYMOUS_ACCESS` (`none`, `read`, `readwrite`) sets what a request without credentials may do. A request that does send credentials must send correct ones, even if anonymous access would have been enough.
 - Failed logins answer `401` with `WWW-Authenticate: Basic realm="cache"`.
 
-How the password check is protected, since the server is internet-facing:
+Credentials are access tokens, not passwords:
 
-- A correct login is verified with argon2 once, then remembered for `CACHE_AUTH_CACHE_TTL` under a keyed hash whose key exists only in memory. Remembered logins skip everything below.
-- At most `CACHE_AUTH_CONCURRENCY` argon2 computations run at a time. Others wait up to `CACHE_AUTH_WAIT_TIMEOUT`, then get `503`.
-- After `CACHE_AUTH_FAILURE_LIMIT` failures from one client address, further attempts from it get `429` without running argon2 until the window ends. This also applies to a correct password from that address if it is not yet remembered.
-- The client address is the TCP peer, unless the peer is in `CACHE_TRUSTED_PROXIES`; then it is the last `X-Forwarded-For` entry. Set this to the load balancer's subnets, otherwise every internet client shares the load balancer's address for throttling.
-- An unknown username costs one argon2 computation, the same as a wrong password.
-
-`hash-password` uses argon2id with 19 MiB of memory, 2 iterations, 1 lane. One verification took 17 ms on an Apple M4 Pro. It has not been timed on the production `t3.medium` yet; see [Open items](#open-items).
+- Each user's password is a random token from `generate-token`. Gradle sends it as the Basic password. `hash-token` refuses tokens too short to be random.
+- The users file stores the token's SHA-256; the server hashes the presented token and compares in constant time.
+- Because a token cannot be guessed, there is no slow password hash, no per-client throttle and no limit on concurrent checks. A wrong token costs one SHA-256 (microseconds), so failed attempts cannot be used to exhaust the CPU, and they never lock out a valid token.
+- Wrong tokens are counted in `auth_failures_total`.
 
 ## HTTP API
 
@@ -109,11 +108,6 @@ Environment variables only. An invalid value or an unknown `CACHE_*` variable st
 | `CACHE_TOUCH_INTERVAL` | `1h` | Minimum time between writing an entry's last-use time to disk |
 | `CACHE_USERS_FILE` | none | Path to the users file |
 | `CACHE_ANONYMOUS_ACCESS` | `none` | `none`, `read`, or `readwrite` |
-| `CACHE_AUTH_CONCURRENCY` | `2` | Concurrent argon2 verifications |
-| `CACHE_AUTH_WAIT_TIMEOUT` | `5s` | Longest wait for a verification slot before `503` |
-| `CACHE_AUTH_FAILURE_LIMIT` | `10/1m` | Failed logins per client address before `429` |
-| `CACHE_AUTH_CACHE_TTL` | `1h` | How long a verified login is remembered |
-| `CACHE_TRUSTED_PROXIES` | none | CIDRs (comma-separated) whose last `X-Forwarded-For` entry is taken as the client address |
 | `CACHE_MAX_CONNECTIONS` | `1024` | Concurrent connections; more wait in the accept backlog |
 | `CACHE_HEADER_TIMEOUT` | `10s` | Time allowed to receive a request head |
 | `CACHE_IDLE_TIMEOUT` | `75s` | Longest pause in a transfer or between requests. Keep it above the load balancer's idle timeout (60 s in production), or clients see sporadic `502` |
@@ -129,7 +123,6 @@ CACHE_DATA_DIR=/opt/build-cache-node/system/cache/artifacts-v2   (or bind-mount 
 CACHE_MAX_SIZE=90GiB
 CACHE_MIN_FREE_SPACE=8GiB
 CACHE_MAX_ARTIFACT_SIZE=1000MiB
-CACHE_TRUSTED_PROXIES=<load balancer subnet CIDRs>
 CACHE_USERS_FILE=<mounted secret with ci-user (readwrite) and developer (read)>
 ```
 
@@ -170,7 +163,7 @@ Metrics, all prefixed `apps_infra_mobile_build_cache_`:
 | `eviction_duration_seconds` | gauge (last pass) | |
 | `oldest_entry_last_used_seconds` | gauge (Unix time) | |
 | `rejected_uploads_total` | counter | `reason` = `too_large`, `no_space` |
-| `auth_failures_total`, `auth_verifications_total`, `auth_throttled_total`, `auth_busy_total` | counter | |
+| `auth_failures_total` | counter | |
 | `connections_active` | gauge | |
 | `startup_scan_duration_seconds`, `invalid_files`, `healthy` | gauge | |
 | `build_info` | gauge | `version` |
@@ -214,9 +207,9 @@ groups:
         expr: increase(apps_infra_mobile_build_cache_rejected_uploads_total[1h]) > 0
       - alert: BuildCacheDisablingClientBuilds
         # Any of these statuses switches off the remote cache for the build that receives it.
-        expr: sum(rate(apps_infra_mobile_build_cache_requests_total{status=~"429|500|503"}[10m])) > 0
+        expr: sum(rate(apps_infra_mobile_build_cache_requests_total{status=~"500|503"}[10m])) > 0
         for: 10m
-      - alert: BuildCachePasswordGuessing
+      - alert: BuildCacheAuthFailures
         expr: rate(apps_infra_mobile_build_cache_auth_failures_total[10m]) > 1
         for: 10m
       - alert: BuildCacheEvictionFailing
@@ -269,7 +262,7 @@ Median time for a single `PUT` and a single `GET` over loopback, file in the pag
 ## Migration from the old node
 
 1. Snapshot the data volume. It is the rollback path: the old node's database goes stale once this server adds or evicts files.
-2. Build the users file with `hash-password` from the existing passwords.
+2. Generate new tokens and build the users file with `hash-token`. Put the CI token in the CI secret store and give developers theirs; the old passwords stop working at the switch.
 3. Stop the old container. Start this one as UID 5000 on port 5071 with the `artifacts-v2` directory as the data directory and the production values above.
 4. The load balancer health check (`GET /cache-node-info/health`) needs no change.
 5. Watch the hit rate, `invalid_files`, and the eviction metrics. Once settled, delete the old node's `db/`, `tmp/`, `upload/`, `conf/` and `logs/` directories.
@@ -277,7 +270,7 @@ Median time for a single `PUT` and a single `GET` over loopback, file in the pag
 ## Development
 
 ```sh
-cargo test --locked                      # unit and integration tests (84)
+cargo test --locked                      # unit and integration tests (73)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 tests/gradle-project/run.sh [gradle…]    # real Gradle: push, pull from a second checkout, oversized outputs
@@ -289,23 +282,22 @@ cargo deny check && cargo audit          # supply chain; configuration in deny.t
 - `tests/gradle-project/run.sh` takes one Gradle executable per version to test. It passed with Gradle 8.13 and 9.8.2. Run it with the versions production builds use.
 - The Rust version is pinned in `rust-toolchain.toml` and in the `Dockerfile`; change both together.
 - `unsafe` is forbidden crate-wide. Direct dependencies are listed with their reason in `Cargo.toml`.
-- `cargo deny check` and `cargo audit` passed on 2026-11-23 (46 crates in `Cargo.lock`, no advisories).
+- `cargo deny check` and `cargo audit` passed on 2026-11-23 with 46 crates. Replacing argon2 with sha2 brought `Cargo.lock` to 40 crates; re-run both before release.
 - No CI pipeline is set up yet. It should run the commands above with `--locked`.
 
 ## Implementation notes
 
 - **Header timeout.** hyper's own header timeout also counts keep-alive idle time, which would close the load balancer's pooled connections after 10 s. The timeouts are implemented on the socket instead: 10 s for a request head once its first byte arrives (or from connect, for the first request), 75 s of inactivity otherwise.
-- **Extra variables:** `CACHE_DISCARD_CEILING`, `CACHE_EVICTION_LOW_WATERMARK`, `CACHE_TOUCH_INTERVAL`, `CACHE_AUTH_WAIT_TIMEOUT`, `CACHE_AUTH_CACHE_TTL`.
-- **Extra metrics:** `auth_verifications_total`, `auth_throttled_total`, `auth_busy_total`, `eviction_errors_total`, `invalid_files`, `healthy`.
+- **Extra variables:** `CACHE_DISCARD_CEILING`, `CACHE_EVICTION_LOW_WATERMARK`, `CACHE_TOUCH_INTERVAL`.
+- **Extra metrics:** `eviction_errors_total`, `invalid_files`, `healthy`.
 - **`SIGHUP` reload** of the users file is implemented.
 - **Storage faults other than a full disk** answer `500`. Only "too large" and "no space" are soft-rejected.
-- **Dependencies:** `blake2` (already required by `argon2`) provides the keyed hash, base64 decoding is hand-written, and `http-body-util` was not needed.
+- **Dependencies:** `sha2` hashes tokens, base64 decoding is hand-written, and `http-body-util` was not needed.
 
 ## Open items
 
 These need the production environment and are not done:
 
-- Time argon2 on a `t3.medium` and confirm the default parameters land in the tens of milliseconds.
 - Run the load test on the production instance type and EBS volume, with and without fsync.
 - Rehearse the migration on a volume restored from the snapshot, and note the startup scan time on cold disks.
 - Run the Gradle regression with the exact Gradle versions production builds use (9.8.2 was the newest available here).

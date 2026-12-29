@@ -237,14 +237,7 @@ impl Store {
 }
 
 fn random_name() -> io::Result<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
-    let mut name = String::with_capacity(32);
-    for b in bytes {
-        name.push(char::from_digit((b >> 4) as u32, 16).unwrap_or('0'));
-        name.push(char::from_digit((b & 15) as u32, 16).unwrap_or('0'));
-    }
-    Ok(name)
+    crate::random_hex(16)
 }
 
 fn join_error(e: tokio::task::JoinError) -> io::Error {

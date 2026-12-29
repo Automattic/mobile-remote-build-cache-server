@@ -21,6 +21,7 @@ gradles=("$@")
 
 cargo build --release --locked --manifest-path "$repo/Cargo.toml"
 server="${CARGO_TARGET_DIR:-$repo/target}/release/apps-infra-mobile-build-cache-server"
+ci_token="$("$server" generate-token)"; dev_token="$("$server" generate-token)"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/cache-gradle-test.XXXXXX")"
 server_pid=""
@@ -33,6 +34,7 @@ trap cleanup EXIT
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 metric() { curl -fsS "http://127.0.0.1:$admin_port/metrics" | awk -v m="apps_infra_mobile_build_cache_$1" '$1 == m { print $2 }'; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
+
 
 DISABLED="The remote build cache was disabled during the build due to errors"
 
@@ -55,9 +57,9 @@ for gradle in "${gradles[@]}"; do
     run="$work/$version"; mkdir -p "$run/data"
     variant="$version-$$"
 
-    # A fresh server per Gradle version, with users made by `hash-password`.
-    printf 'ci-password' | "$server" hash-password ci-user readwrite > "$run/users"
-    printf 'dev-password' | "$server" hash-password developer read >> "$run/users"
+    # A fresh server per Gradle version, with users made by `hash-token`.
+    printf '%s' "$ci_token" | "$server" hash-token ci-user readwrite > "$run/users"
+    printf '%s' "$dev_token" | "$server" hash-token developer read >> "$run/users"
     port="$(free_port)"; admin_port="$(free_port)"
     CACHE_LISTEN="127.0.0.1:$port" CACHE_ADMIN_LISTEN="127.0.0.1:$admin_port" \
     CACHE_DATA_DIR="$run/data" CACHE_USERS_FILE="$run/users" \
@@ -69,12 +71,12 @@ for gradle in "${gradles[@]}"; do
     export REMOTE_CACHE_URL="http://127.0.0.1:$port/cache/"
 
     # 1. Push build as CI.
-    export REMOTE_CACHE_USER=ci-user REMOTE_CACHE_PASSWORD=ci-password REMOTE_CACHE_PUSH=true REMOTE_CACHE_EXPECT_CONTINUE=false
+    export REMOTE_CACHE_USER=ci-user REMOTE_CACHE_PASSWORD="$ci_token" REMOTE_CACHE_PUSH=true REMOTE_CACHE_EXPECT_CONTINUE=false
     gradle_run "$run/checkout-a" "$run/home-a" "$run/push.log" generateAll
     for t in generateA generateB generateC generateD; do expect_executed "$run/push.log" "$t"; done
 
     # 2. Pull build as a developer: other checkout, other Gradle home, read-only.
-    export REMOTE_CACHE_USER=developer REMOTE_CACHE_PASSWORD=dev-password REMOTE_CACHE_PUSH=false
+    export REMOTE_CACHE_USER=developer REMOTE_CACHE_PASSWORD="$dev_token" REMOTE_CACHE_PUSH=false
     gradle_run "$run/checkout-b" "$run/home-b" "$run/pull.log" generateAll
     for t in generateA generateB generateC generateD; do expect_from_cache "$run/pull.log" "$t"; done
     echo "    push then pull: 4 tasks FROM-CACHE"
@@ -83,12 +85,12 @@ for gradle in "${gradles[@]}"; do
     for expect in false true; do
         variant="$version-$$-expect-$expect"
         before="$(metric 'rejected_uploads_total{reason="too_large"}')"
-        export REMOTE_CACHE_USER=ci-user REMOTE_CACHE_PASSWORD=ci-password REMOTE_CACHE_PUSH=true REMOTE_CACHE_EXPECT_CONTINUE=$expect
+        export REMOTE_CACHE_USER=ci-user REMOTE_CACHE_PASSWORD="$ci_token" REMOTE_CACHE_PUSH=true REMOTE_CACHE_EXPECT_CONTINUE=$expect
         gradle_run "$run/checkout-a" "$run/home-a" "$run/big-$expect.log" generateBig generateAfterBig
         after="$(metric 'rejected_uploads_total{reason="too_large"}')"
         [ "$after" -eq $((before + 1)) ] || fail "expected one soft reject (expect=$expect), counter went $before -> $after"
 
-        export REMOTE_CACHE_USER=developer REMOTE_CACHE_PASSWORD=dev-password REMOTE_CACHE_PUSH=false REMOTE_CACHE_EXPECT_CONTINUE=false
+        export REMOTE_CACHE_USER=developer REMOTE_CACHE_PASSWORD="$dev_token" REMOTE_CACHE_PUSH=false REMOTE_CACHE_EXPECT_CONTINUE=false
         gradle_run "$run/checkout-b" "$run/home-b" "$run/big-$expect-pull.log" generateBig generateAfterBig
         expect_executed "$run/big-$expect-pull.log" generateBig
         expect_from_cache "$run/big-$expect-pull.log" generateAfterBig

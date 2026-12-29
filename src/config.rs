@@ -1,6 +1,6 @@
 //! Configuration from environment variables, parsed by hand.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -29,75 +29,6 @@ impl FreeSpace {
     }
 }
 
-/// An IPv4 or IPv6 network in CIDR notation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cidr {
-    addr: IpAddr,
-    prefix: u8,
-}
-
-impl Cidr {
-    pub fn parse(s: &str) -> Result<Cidr, String> {
-        let (addr, prefix) = match s.split_once('/') {
-            Some((a, p)) => (a, Some(p)),
-            None => (s, None),
-        };
-        let addr: IpAddr = addr
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid network address {s:?}"))?;
-        let max = if addr.is_ipv4() { 32 } else { 128 };
-        let prefix = match prefix {
-            Some(p) => p
-                .trim()
-                .parse::<u8>()
-                .ok()
-                .filter(|p| *p <= max)
-                .ok_or_else(|| format!("invalid prefix length in {s:?}"))?,
-            None => max,
-        };
-        Ok(Cidr { addr, prefix })
-    }
-
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self.addr, canonical_ip(ip)) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => {
-                let mask = mask_u128(self.prefix, 32) as u32;
-                u32::from(net) & mask == u32::from(ip) & mask
-            }
-            (IpAddr::V6(net), IpAddr::V6(ip)) => {
-                let mask = mask_u128(self.prefix, 128);
-                u128::from(net) & mask == u128::from(ip) & mask
-            }
-            _ => false,
-        }
-    }
-}
-
-fn mask_u128(prefix: u8, bits: u8) -> u128 {
-    if prefix == 0 {
-        0
-    } else {
-        let full: u128 = if bits == 32 {
-            u32::MAX as u128
-        } else {
-            u128::MAX
-        };
-        (full << (bits - prefix)) & full
-    }
-}
-
-/// Maps IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to plain IPv4.
-pub fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => ip,
-        },
-        v4 => v4,
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: SocketAddr,
@@ -117,12 +48,6 @@ pub struct Config {
     pub touch_interval: Duration,
     pub users_file: Option<PathBuf>,
     pub anonymous_access: Access,
-    pub auth_concurrency: usize,
-    pub auth_wait_timeout: Duration,
-    pub auth_failure_limit: u32,
-    pub auth_failure_window: Duration,
-    pub auth_cache_ttl: Duration,
-    pub trusted_proxies: Vec<Cidr>,
     pub max_connections: usize,
     pub header_timeout: Duration,
     pub idle_timeout: Duration,
@@ -147,11 +72,6 @@ pub const KNOWN_VARS: &[&str] = &[
     "CACHE_TOUCH_INTERVAL",
     "CACHE_USERS_FILE",
     "CACHE_ANONYMOUS_ACCESS",
-    "CACHE_AUTH_CONCURRENCY",
-    "CACHE_AUTH_WAIT_TIMEOUT",
-    "CACHE_AUTH_FAILURE_LIMIT",
-    "CACHE_AUTH_CACHE_TTL",
-    "CACHE_TRUSTED_PROXIES",
     "CACHE_MAX_CONNECTIONS",
     "CACHE_HEADER_TIMEOUT",
     "CACHE_IDLE_TIMEOUT",
@@ -179,12 +99,6 @@ impl Default for Config {
             touch_interval: Duration::from_secs(3600),
             users_file: None,
             anonymous_access: Access::None,
-            auth_concurrency: 2,
-            auth_wait_timeout: Duration::from_secs(5),
-            auth_failure_limit: 10,
-            auth_failure_window: Duration::from_secs(60),
-            auth_cache_ttl: Duration::from_secs(3600),
-            trusted_proxies: Vec::new(),
             max_connections: 1024,
             header_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(75),
@@ -289,27 +203,6 @@ impl Config {
                     ));
                 }
             };
-        }
-        if let Some(v) = var("CACHE_AUTH_CONCURRENCY") {
-            c.auth_concurrency = field("CACHE_AUTH_CONCURRENCY", parse_count(&v))?;
-        }
-        if let Some(v) = var("CACHE_AUTH_WAIT_TIMEOUT") {
-            c.auth_wait_timeout = field("CACHE_AUTH_WAIT_TIMEOUT", parse_duration(&v))?;
-        }
-        if let Some(v) = var("CACHE_AUTH_FAILURE_LIMIT") {
-            (c.auth_failure_limit, c.auth_failure_window) =
-                field("CACHE_AUTH_FAILURE_LIMIT", parse_rate(&v))?;
-        }
-        if let Some(v) = var("CACHE_AUTH_CACHE_TTL") {
-            c.auth_cache_ttl = field("CACHE_AUTH_CACHE_TTL", parse_positive_duration(&v))?;
-        }
-        if let Some(v) = var("CACHE_TRUSTED_PROXIES") {
-            c.trusted_proxies = v
-                .split(|ch: char| ch == ',' || ch.is_whitespace())
-                .filter(|s| !s.is_empty())
-                .map(Cidr::parse)
-                .collect::<Result<_, _>>()
-                .map_err(|e| format!("CACHE_TRUSTED_PROXIES: {e}"))?;
         }
         if let Some(v) = var("CACHE_MAX_CONNECTIONS") {
             c.max_connections = field("CACHE_MAX_CONNECTIONS", parse_count(&v))?;
@@ -470,20 +363,6 @@ fn parse_count(s: &str) -> Result<usize, String> {
     }
 }
 
-/// Parses `CACHE_AUTH_FAILURE_LIMIT`, for example `10/1m`.
-pub fn parse_rate(s: &str) -> Result<(u32, Duration), String> {
-    let (count, window) = s
-        .split_once('/')
-        .ok_or_else(|| format!("expected COUNT/WINDOW such as 10/1m, got {s:?}"))?;
-    let count = count
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|c| *c > 0)
-        .ok_or_else(|| format!("expected a positive count in {s:?}"))?;
-    Ok((count, parse_positive_duration(window)?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn free_space_and_rate() {
+    fn free_space() {
         assert_eq!(parse_free_space("8GiB"), Ok(FreeSpace::Bytes(8 << 30)));
         assert_eq!(parse_free_space("10%"), Ok(FreeSpace::Percent(10.0)));
         assert_eq!(parse_free_space("2.5%"), Ok(FreeSpace::Percent(2.5)));
@@ -544,29 +423,6 @@ mod tests {
         assert!(parse_free_space("abc%").is_err());
         assert_eq!(FreeSpace::Percent(10.0).resolve(1000), 100);
         assert_eq!(FreeSpace::Bytes(7).resolve(1000), 7);
-        assert_eq!(parse_rate("10/1m"), Ok((10, Duration::from_secs(60))));
-        assert!(parse_rate("10").is_err());
-        assert!(parse_rate("0/1m").is_err());
-        assert!(parse_rate("10/0s").is_err());
-    }
-
-    #[test]
-    fn cidrs() {
-        let c = Cidr::parse("10.0.3.0/24").unwrap();
-        assert!(c.contains("10.0.3.39".parse().unwrap()));
-        assert!(!c.contains("10.0.6.231".parse().unwrap()));
-        assert!(c.contains("::ffff:10.0.3.1".parse().unwrap()));
-        assert!(!c.contains("::1".parse().unwrap()));
-        let all = Cidr::parse("0.0.0.0/0").unwrap();
-        assert!(all.contains("203.0.113.9".parse().unwrap()));
-        let host = Cidr::parse("192.0.2.7").unwrap();
-        assert!(host.contains("192.0.2.7".parse().unwrap()));
-        assert!(!host.contains("192.0.2.8".parse().unwrap()));
-        let v6 = Cidr::parse("fd00::/8").unwrap();
-        assert!(v6.contains("fd12::1".parse().unwrap()));
-        assert!(!v6.contains("fe80::1".parse().unwrap()));
-        assert!(Cidr::parse("10.0.0.0/33").is_err());
-        assert!(Cidr::parse("nonsense").is_err());
     }
 
     #[test]
@@ -584,8 +440,6 @@ mod tests {
             ("CACHE_MIN_FREE_SPACE", "8GiB"),
             ("CACHE_MAX_ARTIFACT_SIZE", "1000MiB"),
             ("CACHE_ADMIN_LISTEN", ""),
-            ("CACHE_TRUSTED_PROXIES", "10.0.3.0/24, 10.0.6.0/24"),
-            ("CACHE_AUTH_FAILURE_LIMIT", "5/30s"),
             ("CACHE_ANONYMOUS_ACCESS", "read"),
             ("CACHE_FSYNC", "false"),
         ])
@@ -593,9 +447,6 @@ mod tests {
         assert_eq!(c.max_size, Some(90 << 30));
         assert_eq!(c.discard_ceiling, 4000 << 20);
         assert_eq!(c.admin_listen, None);
-        assert_eq!(c.trusted_proxies.len(), 2);
-        assert_eq!(c.auth_failure_limit, 5);
-        assert_eq!(c.auth_failure_window, Duration::from_secs(30));
         assert_eq!(c.anonymous_access, Access::Read);
         assert!(!c.fsync);
     }

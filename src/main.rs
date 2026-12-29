@@ -19,8 +19,11 @@ Usage:
   apps-infra-mobile-build-cache-server [serve]
       Run the server. Configuration comes from CACHE_* environment variables;
       see README.md.
-  apps-infra-mobile-build-cache-server hash-password <username> <read|readwrite>
-      Read a password from standard input and print the line for the users file.
+  apps-infra-mobile-build-cache-server generate-token
+      Print a new random access token.
+  apps-infra-mobile-build-cache-server hash-token <username> <read|readwrite>
+      Read an access token from standard input and print the line for the
+      users file.
   apps-infra-mobile-build-cache-server healthcheck
       Ask the local server for /ping; exit 0 if it answers (for Docker HEALTHCHECK).
   apps-infra-mobile-build-cache-server --version
@@ -31,7 +34,8 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         [] | ["serve"] => serve(),
-        ["hash-password", username, role] => hash_password(username, role),
+        ["generate-token"] => auth::generate_token().map(|t| println!("{t}")),
+        ["hash-token", username, role] => hash_token(username, role),
         ["healthcheck"] => healthcheck(),
         ["--version" | "-V"] => {
             println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
@@ -52,7 +56,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn hash_password(username: &str, role: &str) -> Result<(), String> {
+fn hash_token(username: &str, role: &str) -> Result<(), String> {
     if username.is_empty() || username.contains(':') || username.chars().any(char::is_control) {
         return Err(
             "username must be non-empty and must not contain ':' or control characters".into(),
@@ -61,23 +65,25 @@ fn hash_password(username: &str, role: &str) -> Result<(), String> {
     if role != "read" && role != "readwrite" {
         return Err("role must be read or readwrite".into());
     }
-    let mut password = Vec::new();
+    let mut token = Vec::new();
     std::io::stdin()
-        .read_to_end(&mut password)
-        .map_err(|e| format!("cannot read password from standard input: {e}"))?;
-    // `echo password | …` and here-strings add a line ending that is not part
-    // of the password.
-    if password.ends_with(b"\n") {
-        password.pop();
-        if password.ends_with(b"\r") {
-            password.pop();
+        .read_to_end(&mut token)
+        .map_err(|e| format!("cannot read token from standard input: {e}"))?;
+    // `echo token | …` and here-strings add a line ending that is not part of
+    // the token.
+    if token.ends_with(b"\n") {
+        token.pop();
+        if token.ends_with(b"\r") {
+            token.pop();
         }
     }
-    if password.is_empty() {
-        return Err("empty password on standard input".into());
+    if token.len() < auth::MIN_TOKEN_LEN {
+        return Err(format!(
+            "token on standard input is shorter than {} characters; use `generate-token`",
+            auth::MIN_TOKEN_LEN
+        ));
     }
-    let hash = auth::hash_password(&password)?;
-    println!("{username}:{role}:{hash}");
+    println!("{username}:{role}:{}", auth::hash_token(&token));
     Ok(())
 }
 
@@ -142,7 +148,6 @@ fn log_config(cfg: &Config, users: usize) {
         Access::Read => "read",
         Access::ReadWrite => "readwrite",
     };
-    let proxies = cfg.trusted_proxies.len();
     log::info(
         "starting",
         &[
@@ -170,21 +175,6 @@ fn log_config(cfg: &Config, users: usize) {
             ),
             ("users", users.into()),
             ("anonymous_access", anonymous.into()),
-            ("auth_concurrency", cfg.auth_concurrency.into()),
-            (
-                "auth_wait_timeout_ms",
-                (cfg.auth_wait_timeout.as_millis() as u64).into(),
-            ),
-            ("auth_failure_limit", cfg.auth_failure_limit.into()),
-            (
-                "auth_failure_window_seconds",
-                cfg.auth_failure_window.as_secs().into(),
-            ),
-            (
-                "auth_cache_ttl_seconds",
-                cfg.auth_cache_ttl.as_secs().into(),
-            ),
-            ("trusted_proxies", proxies.into()),
             ("max_connections", cfg.max_connections.into()),
             (
                 "header_timeout_ms",

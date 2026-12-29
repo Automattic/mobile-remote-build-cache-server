@@ -19,6 +19,18 @@ use std::time::Instant;
 
 use tokio::sync::Notify;
 
+/// Lowercase hex encoding.
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `n` random bytes from the OS, hex-encoded.
+pub fn random_hex(n: usize) -> std::io::Result<String> {
+    let mut bytes = vec![0u8; n];
+    getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(to_hex(&bytes))
+}
+
 /// Shared state of one server instance.
 pub struct App {
     pub cfg: config::Config,
